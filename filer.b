@@ -482,6 +482,8 @@ drawdirico(t: ref Toplevel)
 		if(l > longest)
 			longest = l;
 	}
+	if(longest > 12)
+		longest = 12;
 	longest += 2;
 
 	minw := (longest*Fontwidth);
@@ -493,12 +495,15 @@ drawdirico(t: ref Toplevel)
 
 	xwid := Xwidth;
 	x := w/minw;
+	if (x == 0)
+		x = 1;
 	x = w/x;
 	if(x > xwid)
 		xwid = x;
 
 	x = xwid/2;
 	y := 20;
+	max_lines := 1;
 
 	for(i = 0; i < nde; i++) {
 		sx := string x;
@@ -507,22 +512,49 @@ drawdirico(t: ref Toplevel)
 		
 		id := tk->cmd(t, ".fc.c create image "+sx+" "+
 				string y+" -image "+img);
-		tk->cmd(t, ".fc.c create text "+sx+
-				" "+string (y+25)+" -text "+de[i].name);
 
+		chars := xwid / Fontwidth;
+		if (chars < 1) chars = 1;
+		
+		name := de[i].name;
+		wrapped := "";
+		while (len name > chars) {
+			wrapped += name[0:chars] + "\n";
+			name = name[chars:];
+		}
+		wrapped += name;
+		
+		lines := (len de[i].name + chars - 1) / chars;
+		if (lines > max_lines)
+			max_lines = lines;
+			
+		id_txt := tk->cmd(t, ".fc.c create text "+sx+
+				" "+string (y+25)+" -text {"+wrapped+"} -justify center");
+
+		# Bindings for the icon
 		base := ".fc.c bind "+id;
 		tk->cmd(t, base+" <Double-Button-1> {send fc %b "+string i+"}");
 		tk->cmd(t, base+" <Button-2> {send fc %b "+string i+"}");
 		tk->cmd(t, base+" <Motion-Button-2> {}");
 		tk->cmd(t, base+" <Button-3> {send fc %b "+string i+"}");
 		tk->cmd(t, base+" <Motion-Button-3> {}");
+
+		# Bindings for the text
+		base = ".fc.c bind "+id_txt;
+		tk->cmd(t, base+" <Double-Button-1> {send fc %b "+string i+"}");
+		tk->cmd(t, base+" <Button-2> {send fc %b "+string i+"}");
+		tk->cmd(t, base+" <Motion-Button-2> {}");
+		tk->cmd(t, base+" <Button-3> {send fc %b "+string i+"}");
+		tk->cmd(t, base+" <Motion-Button-3> {}");
+		
 		x += xwid;
 		if(x > w) {
 			x = xwid/2;
-			y += 50;
+			y += 35 + max_lines * 15;
+			max_lines = 1;
 		}
 	}
-	y += 50;
+	y += 35 + max_lines * 15;
 	x = int tk->cmd(t, ".fc.c cget actwidth");
 	tk->cmd(t, ".fc.c configure -scrollregion { 0 0 "+string x+" "+string y+"}");
 }
