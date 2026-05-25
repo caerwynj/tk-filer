@@ -37,6 +37,10 @@ include "arrays.m";
 include "string.m";
 	strings: String;
 
+include "sh.m";
+
+include "newns.m";
+
 Fontwidth: 	int;
 font:		string;
 Xwidth:		con 50;
@@ -47,11 +51,6 @@ WmDir: module
 };
 
 Wm: module
-{
-	init:	fn(ctxt: ref Draw->Context, argv: list of string);
-};
-
-Command: module
 {
 	init:	fn(ctxt: ref Draw->Context, argv: list of string);
 };
@@ -133,6 +132,8 @@ FilerWin: adt
 
 	dragging: int;
 	dragitem: ref Sys->Dir;
+
+	appicons: list of (string, string);	# (approot, registered tk image name)
 };
 
 cmdname: string;
@@ -349,7 +350,9 @@ f:	for(;;) alt {
 			break;
 		case action[0] {
 		'1' =>
-			button1(w, w.de[nd]);
+			button1(w, w.de[nd], 0);
+		'2' =>
+			button1(w, w.de[nd], 1);
 		'3' =>
 			button3(w, w.de[nd]);
 		'm' =>
@@ -409,7 +412,9 @@ defcursor(t: ref Toplevel)
 	tk->cmd(t, "cursor -default");
 }
 
-button1(w: ref FilerWin, item: ref Dir)
+# asfolder != 0 opens an !App folder in the filer instead of launching it
+# (middle-button double-click), mirroring Shift+double-click on RISC OS.
+button1(w: ref FilerWin, item: ref Dir, asfolder: int)
 {
 	t := w.t;
 	mod: Wm;
@@ -429,6 +434,11 @@ button1(w: ref FilerWin, item: ref Dir)
 	ft := filetype(t, item, exec);
 
 	if(item.mode & Sys->DMDIR) {
+		if(!asfolder && isapp(exec)) {
+			defcursor(t);
+			spawn launch_app(exec);
+			return;
+		}
 		if(w.walk != 0) {
 			w.path = npath;
 			getdir(w, npath+name);
@@ -451,6 +461,83 @@ applinit(mod: Wm, ctxt: ref Draw->Context, args: list of string)
 {
 	sys->pctl(sys->NEWPGRP|sys->FORKFD, nil);
 	spawn mod->init(ctxt, args);
+}
+
+# basename component of a path, ignoring a trailing '/'
+basename(path: string): string
+{
+	if(path != nil && path[len path-1] == '/')
+		path = path[0:len path-1];
+	for(i := len path-1; i >= 0; i--)
+		if(path[i] == '/')
+			return path[i+1:];
+	return path;
+}
+
+# A RISC OS-style app folder: name begins with '!' and contains a '!Boot' file.
+isapp(path: string): int
+{
+	if(path == nil)
+		return 0;
+	base := basename(path);
+	if(base == nil || base[0] != '!')
+		return 0;
+	if(path[len path-1] == '/')
+		path = path[0:len path-1];
+	(ok, nil) := sys->stat(path + "/!Boot");
+	return ok >= 0;
+}
+
+# Register (once per window) the app's own icon from <approot>/icons/<name>.bit.
+# Returns the tk image name, or "" if the app has no icon file.
+app_icon(w: ref FilerWin, approot: string): string
+{
+	if(approot[len approot-1] == '/')
+		approot = approot[0:len approot-1];
+	for(l := w.appicons; l != nil; l = tl l) {
+		(p, tkname) := hd l;
+		if(p == approot)
+			return tkname;
+	}
+	iconbase := approot + "/icons/" + basename(approot);
+	(ok, nil) := sys->stat(iconbase + ".bit");
+	if(ok < 0)
+		return "";
+	name := sys->sprint("WmDir_App_%d", len w.appicons);
+	# '@' tells tk to use the path verbatim instead of prefixing /icons/tk/.
+	tk->cmd(w.t, sys->sprint("image create bitmap %s -file @%s.bit -maskfile @%s.mask",
+		name, iconbase, iconbase));
+	w.appicons = (approot, name) :: w.appicons;
+	return name;
+}
+
+# Launch a RISC OS-style app folder: fork a private namespace, apply the app's
+# '!Boot' namespace file (with $approot bound to the folder), then run '!Run'.
+launch_app(approot: string)
+{
+	if(approot[len approot-1] == '/')
+		approot = approot[0:len approot-1];
+	sys->pctl(Sys->NEWPGRP|Sys->FORKFD|Sys->FORKNS|Sys->FORKENV, nil);
+
+	environ := load Env Env->PATH;
+	if(environ != nil)
+		environ->setenv("approot", approot);
+
+	ns := load Newns Newns->PATH;
+	if(ns != nil) {
+		err := ns->newns(nil, approot + "/!Boot");
+		if(err != nil) {
+			sys->fprint(sys->fildes(2), "wmdir: !Boot %s: %s\n", approot, err);
+			return;
+		}
+	}
+
+	sh := load Sh Sh->PATH;
+	if(sh == nil) {
+		sys->fprint(sys->fildes(2), "wmdir: cannot load %s: %r\n", Sh->PATH);
+		return;
+	}
+	sh->init(ctxt, "sh" :: approot + "/!Run" :: nil);
 }
 
 
@@ -593,6 +680,8 @@ drawdirtxt(w: ref FilerWin)
 
 		base := ".fc.c bind "+id;
 		tk->cmd(t, base+" <Double-Button-1> {send fc 1 "+string i+"}");
+		tk->cmd(t, base+" <Double-Button-2> {send fc 2 "+string i+"}");
+		tk->cmd(t, base+" <Motion-Button-2> {}");
 		tk->cmd(t, base+" <Button-3> {send fc 3 "+string i+"}");
 		tk->cmd(t, base+" <Motion-Button-3> {}");
 		tk->cmd(t, base+" <Motion-Button-1> {send fc m "+string i+"}");
@@ -641,9 +730,15 @@ drawdirico(w_win: ref FilerWin)
 		if(w_win.hide && i > 0 && w_win.de[i].name[0] == '.')
 			continue;
 		sx := string x;
-		ft := filetype(t, w_win.de[i], w_win.de[i].name);
-		img := ft.tkname;
-		
+		img: string;
+		fullpath := w_win.path + w_win.de[i].name;
+		if((w_win.de[i].mode & Sys->DMDIR) && isapp(fullpath)) {
+			img = app_icon(w_win, fullpath);
+			if(img == "")
+				img = dirtype.tkname;
+		} else
+			img = filetype(t, w_win.de[i], w_win.de[i].name).tkname;
+
 		id := tk->cmd(t, ".fc.c create image "+sx+" "+
 				string y+" -image "+img);
 
@@ -668,7 +763,7 @@ drawdirico(w_win: ref FilerWin)
 		# Bindings for the icon
 		base := ".fc.c bind "+id;
 		tk->cmd(t, base+" <Double-Button-1> {send fc 1 "+string i+"}");
-		tk->cmd(t, base+" <Button-2> {send fc 2 "+string i+"}");
+		tk->cmd(t, base+" <Double-Button-2> {send fc 2 "+string i+"}");
 		tk->cmd(t, base+" <Motion-Button-2> {}");
 		tk->cmd(t, base+" <Button-3> {send fc 3 "+string i+"}");
 		tk->cmd(t, base+" <Motion-Button-3> {}");
@@ -677,7 +772,7 @@ drawdirico(w_win: ref FilerWin)
 		# Bindings for the text
 		base = ".fc.c bind "+id_txt;
 		tk->cmd(t, base+" <Double-Button-1> {send fc 1 "+string i+"}");
-		tk->cmd(t, base+" <Button-2> {send fc 2 "+string i+"}");
+		tk->cmd(t, base+" <Double-Button-2> {send fc 2 "+string i+"}");
 		tk->cmd(t, base+" <Motion-Button-2> {}");
 		tk->cmd(t, base+" <Button-3> {send fc 3 "+string i+"}");
 		tk->cmd(t, base+" <Motion-Button-3> {}");
