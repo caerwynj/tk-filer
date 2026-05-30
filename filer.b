@@ -229,6 +229,8 @@ create_window(argv: list of string)
 	tk->cmd(t, s0);
 	s1 := sys->sprint("image create bitmap %s -file %s.bit -maskfile %s.mask", dirtype.tkname, dirtype.icon, dirtype.icon);
 	tk->cmd(t, s1);
+	# Default icon for !App folders that ship no icon of their own.
+	tk->cmd(t, "image create bitmap WmDir_AppDef -file bomb.bit -maskfile bomb.mask");
 	for (i := 0; i < len filetypes; i++) {
 		s := sys->sprint("image create bitmap %s -file %s.bit -maskfile %s.mask", filetypes[i].tkname, filetypes[i].icon, filetypes[i].icon);
 		tk->cmd(t, s);
@@ -489,7 +491,8 @@ isapp(path: string): int
 }
 
 # Register (once per window) the app's own icon from <approot>/icons/<name>.bit.
-# Returns the tk image name, or "" if the app has no icon file.
+# Returns the tk image name, or the shared WmDir_AppDef (bomb) icon when the
+# app ships no icon of its own.
 app_icon(w: ref FilerWin, approot: string): string
 {
 	if(approot[len approot-1] == '/')
@@ -502,7 +505,7 @@ app_icon(w: ref FilerWin, approot: string): string
 	iconbase := approot + "/icons/" + basename(approot);
 	(ok, nil) := sys->stat(iconbase + ".bit");
 	if(ok < 0)
-		return "";
+		return "WmDir_AppDef";
 	name := sys->sprint("WmDir_App_%d", len w.appicons);
 	# '@' tells tk to use the path verbatim instead of prefixing /icons/tk/.
 	tk->cmd(w.t, sys->sprint("image create bitmap %s -file @%s.bit -maskfile @%s.mask",
@@ -520,8 +523,16 @@ launch_app(approot: string)
 	sys->pctl(Sys->NEWPGRP|Sys->FORKFD|Sys->FORKNS|Sys->FORKENV, nil);
 
 	environ := load Env Env->PATH;
-	if(environ != nil)
+	if(environ != nil) {
 		environ->setenv("approot", approot);
+		# Hint to tkclient (via $wmicon) where to find this app's
+		# toolbar icon when it minimizes. Only set when the icon
+		# file actually exists, so apps without one show text.
+		iconp := approot + "/icons/" + basename(approot) + ".bit";
+		(ok, nil) := sys->stat(iconp);
+		if(ok >= 0)
+			environ->setenv("wmicon", iconp);
+	}
 
 	ns := load Newns Newns->PATH;
 	if(ns != nil) {
@@ -734,8 +745,6 @@ drawdirico(w_win: ref FilerWin)
 		fullpath := w_win.path + w_win.de[i].name;
 		if((w_win.de[i].mode & Sys->DMDIR) && isapp(fullpath)) {
 			img = app_icon(w_win, fullpath);
-			if(img == "")
-				img = dirtype.tkname;
 		} else
 			img = filetype(t, w_win.de[i], w_win.de[i].name).tkname;
 
