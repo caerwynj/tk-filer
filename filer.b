@@ -7,7 +7,7 @@ include "sys.m";
 include "draw.m";
 	draw: Draw;
 	ctxt: ref Draw->Context;
-	Font: import draw;
+	Font, Rect: import draw;
 
 include "tk.m";
 	tk: Tk;
@@ -43,7 +43,8 @@ include "newns.m";
 
 Fontwidth: 	int;
 font:		string;
-Xwidth:		con 50;
+IconColW:	con 96;	# icon column: wide enough for ~12-char names without wrap
+MINCOL:		con 2;	# minimum icon columns even on a narrow window
 
 WmDir: module
 {
@@ -134,6 +135,7 @@ FilerWin: adt
 	dragitem: ref Sys->Dir;
 
 	appicons: list of (string, string);	# (approot, registered tk image name)
+	curwidth: int;				# last-known toplevel width (from %w on <Configure>)
 };
 
 cmdname: string;
@@ -211,7 +213,9 @@ create_window(argv: list of string)
 	w.t = t;
 	w.wmctl = wmctl;
 	w.filecmd = chan of string;
-	w.conf = chan of string;
+	# Buffered so Tk's <Configure> sends during a drag don't block,
+	# letting the conf-handler drain to the most recent width.
+	w.conf = chan[32] of string;
 	w.opt = chan of string;
 	w.key = readdir->NAME;
 	w.walk = 0;
@@ -252,11 +256,17 @@ create_window(argv: list of string)
 	for (c:=0; c<len dirwin_cfg; c++)
 		tk->cmd(t, dirwin_cfg[c]);
 	tk->cmd(t, "bind .fc.c <ButtonRelease-1> {send fc R %X %Y}");
-	drawdir(w);
-	tk->cmd(t, "update; cursor -default");
-	tk->cmd(t, "bind . <Configure> {send cf conf}");
+	# Bind Configure on the canvas only -- its %w is the canvas's own
+	# width, which is exactly what drawdirico needs (the scrollbar is
+	# a sibling, not inside the canvas).
+	tk->cmd(t, "bind .fc.c <Configure> {send cf %w}");
 	tkclient->onscreen(t, nil);
 	tkclient->startinput(t, "kbd"::"ptr"::nil);
+	# Geometry settled; seed curwidth from the canvas actwidth, then draw.
+	tk->cmd(t, "update");
+	w.curwidth = int tk->cmd(t, ".fc.c cget -actwidth");
+	drawdir(w);
+	tk->cmd(t, "update; cursor -default");
 
 	<-winlock;
 	windows = w :: windows;
@@ -297,7 +307,37 @@ f:	for(;;) alt {
 			exit;
 		}
 		tkclient->wmctl(t, s);
-	<-w.conf =>
+		# WM-driven reshape: tkclient updates top.screenr but
+		# the <Configure> binding doesn't always fire, so redraw
+		# explicitly whenever we see a "rect" wmctl.
+		(nil, toks) := sys->tokenize(s, " \t\n");
+		if(toks != nil && hd toks == "rect") {
+			tk->cmd(t, "update");
+			tk->cmd(t, ".fc.c delete all");
+			drawdir(w);
+			tk->cmd(t, "update");
+		}
+	cs := <-w.conf =>
+		# %w from <Configure>: canvas width. A drag fires many
+		# events; drain the (buffered) queue, then force an update
+		# and read the canvas's CURRENT actwidth -- which may be
+		# fresher than even the latest queued %w.
+	drain:
+		for(;;) alt {
+		next := <-w.conf =>
+			cs = next;
+		* =>
+			break drain;
+		}
+		tk->cmd(t, "update");
+		actw := int tk->cmd(t, ".fc.c cget -actwidth");
+		if(actw > 0)
+			w.curwidth = actw;
+		else {
+			nw := int cs;
+			if(nw > 0)
+				w.curwidth = nw;
+		}
 		tk->cmd(t, ".fc.c delete all");
 		drawdir(w);
 		tk->cmd(t, ".fc.c yview moveto 0; update");
@@ -706,38 +746,25 @@ drawdirtxt(w: ref FilerWin)
 drawdirico(w_win: ref FilerWin)
 {
 	t := w_win.t;
-	w := int tk->cmd(t, ".fc.c cget actwidth");
+	# w is the canvas's own width: from the cached %w on <Configure>
+	# (always fresh), otherwise read it directly. Subtract the canvas's
+	# 2px border on each side. Never resize the toplevel here.
+	w := w_win.curwidth;
+	if(w == 0)
+		w = int tk->cmd(t, ".fc.c cget -actwidth");
+	w -= 4;
+	if(w < 1)
+		w = 1;
+	cols := w / IconColW;
+	if(cols < MINCOL)
+		cols = MINCOL;
+	xwid := w / cols;
 
-	longest := 0;
-	for(i := 0; i < w_win.nde; i++) {
-		l := len w_win.de[i].name;
-		if(l > longest)
-			longest = l;
-	}
-	if(longest > 12)
-		longest = 12;
-	longest += 2;
-
-	minw := (longest*Fontwidth);
-	if( w < minw ){
-		w = minw + int tk->cmd(t, ".fc.scroll cget actwidth");
-		tk->cmd(t, ". configure -width "+string w);
-		w = minw;
-	}
-
-	xwid := Xwidth;
-	x := w/minw;
-	if (x == 0)
-		x = 1;
-	x = w/x;
-	if(x > xwid)
-		xwid = x;
-
-	x = xwid/2;
+	x := xwid/2;
 	y := 20;
 	max_lines := 1;
 
-	for(i = 0; i < w_win.nde; i++) {
+	for(i := 0; i < w_win.nde; i++) {
 		if(w_win.hide && i > 0 && w_win.de[i].name[0] == '.')
 			continue;
 		sx := string x;
@@ -795,8 +822,7 @@ drawdirico(w_win: ref FilerWin)
 		}
 	}
 	y += 35 + max_lines * 15;
-	x = int tk->cmd(t, ".fc.c cget actwidth");
-	tk->cmd(t, ".fc.c configure -scrollregion { 0 0 "+string x+" "+string y+"}");
+	tk->cmd(t, ".fc.c configure -scrollregion { 0 0 "+string w+" "+string y+"}");
 }
 
 sysname(): string
