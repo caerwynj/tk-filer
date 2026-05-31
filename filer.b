@@ -172,6 +172,13 @@ init(env: ref Draw->Context, argv: list of string)
 		sys->fprint(sys->fildes(2), "dir: no window context\n");
 		raise "fail:bad context";
 	}
+	# Run in our own pgrp like wm/edit and the other wm apps do.
+	# Without this we share wm/wm's pgrp via sh's '&' (runasync only
+	# does FORKFD), and the wm's per-client cleanup path may not see
+	# us fully gone until our pgrp dies. With our own pgrp, when the
+	# last window_loop thread exits, the pgrp collapses and the wm
+	# observes the /chan/wmctl disconnect immediately.
+	sys->pctl(Sys->NEWPGRP, nil);
 	draw = load Draw Draw->PATH;
 	tk   = load Tk Tk->PATH;
 	tkclient = load Tkclient Tkclient->PATH;
@@ -562,6 +569,26 @@ launch_app(approot: string)
 		approot = approot[0:len approot-1];
 	sys->pctl(Sys->NEWPGRP|Sys->FORKFD|Sys->FORKNS|Sys->FORKENV, nil);
 
+	# After FORKFD we hold a COPY of every filer fd, including each
+	# window's /chan/wmctl connection. If we leave them open, sh's
+	# runasync (the '&' background fork) will copy them again into
+	# the launched app's fd table, and the wm won't see our window's
+	# disconnect until the app exits -- which is exactly the "filer
+	# stays visible until !App quits" bug. Overwrite each inherited
+	# wmctl fd with /dev/null in this process so the ref count on
+	# the real wmctl chan goes back to just the filer's own.
+	<-winlock;
+	wins := windows;
+	winlock <-= 1;
+	nfd := sys->open("/dev/null", Sys->ORDWR);
+	if(nfd != nil) {
+		for(l := wins; l != nil; l = tl l) {
+			ww := hd l;
+			if(ww.t != nil && ww.t.ctxt != nil && ww.t.ctxt.connfd != nil)
+				sys->dup(nfd.fd, ww.t.ctxt.connfd.fd);
+		}
+	}
+
 	environ := load Env Env->PATH;
 	if(environ != nil) {
 		environ->setenv("approot", approot);
@@ -588,7 +615,11 @@ launch_app(approot: string)
 		sys->fprint(sys->fildes(2), "wmdir: cannot load %s: %r\n", Sh->PATH);
 		return;
 	}
-	sh->init(ctxt, "sh" :: approot + "/!Run" :: nil);
+	# Launch the way wm/wm launches its children: sh->run with '{$*&}'
+	# so sh forks the !Run script into the background and returns,
+	# rather than holding this thread inside sh->init for the
+	# lifetime of the app.
+	sh->run(ctxt, "{$*&}" :: approot + "/!Run" :: nil);
 }
 
 
